@@ -1,0 +1,105 @@
+# Build, test, publish the image, and hand the new version to GitOps.
+#
+#   push to main -> test -> image ghcr.io/<org>/sample-app:<sha> -> commit the tag
+#   to <org>/deployment apps/sample-app/ -> Argo CD in the lab rolls it out.
+#
+# Runs on GitHub-hosted runners by default. To use the self-hosted runners from
+# `./lab runner` (private repositories only), set the repository or organization
+# variable RUNS_ON to `self-hosted`.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # Your deployment repository; override with the variable DEPLOYMENT_REPO.
+  DEPLOYMENT_REPO: ${{ vars.DEPLOYMENT_REPO || format('{0}/deployment', github.repository_owner) }}
+
+jobs:
+  test:
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  image:
+    # Pull requests build the image but never publish or deploy it.
+    needs: test
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: tag
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          build-args: VERSION=${{ steps.tag.outputs.tag }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  deploy:
+    # GitOps: CI never talks to the cluster. It commits the new tag to the
+    # deployment repository with a deploy key (write access to that repository
+    # only, from `./lab deploy-key sample-app`), and Argo CD does the rest.
+    if: github.event_name != 'pull_request'
+    needs: image
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    concurrency: deploy-${{ github.repository }}
+    steps:
+      - name: Is a deploy key set?
+        id: key
+        env:
+          KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::No DEPLOY_KEY secret: image published, deployment repository not updated. See ./lab deploy-key."; fi
+      - name: Check out the deployment repository
+        if: steps.key.outputs.ok
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.DEPLOYMENT_REPO }}
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+          path: deployment
+      - name: Set the image tag
+        if: steps.key.outputs.ok
+        working-directory: deployment/apps/sample-app
+        env:
+          TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          sed -i -E "s|^(\s*newName:).*|\1 ${IMAGE}|; s|^(\s*newTag:).*|\1 \"${TAG}\"|" kustomization.yaml
+          git diff --stat
+      - name: Commit and push
+        if: steps.key.outputs.ok
+        working-directory: deployment
+        env:
+          TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          git config user.name "sample-app CI"
+          git config user.email "ci@users.noreply.github.com"
+          git commit -am "deploy: sample-app ${TAG}" || { echo "already at ${TAG}"; exit 0; }
+          for i in 1 2 3; do git push && exit 0; git pull --rebase; done
+          exit 1
